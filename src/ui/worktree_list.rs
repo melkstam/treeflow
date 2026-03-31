@@ -18,8 +18,6 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         return;
     };
 
-    // Wide mode: list (40%) + detail (60%)
-    // Narrow mode (<100 cols): list only
     let wide = area.width >= 100;
 
     if wide {
@@ -35,21 +33,7 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_list(frame: &mut Frame, app: &App, repo: &RepoState, area: Rect) {
-    let title = if repo.search_active {
-        format!(" {} / {} ", repo.repo_name, repo.search_query)
-    } else {
-        format!(" {} ", repo.repo_name)
-    };
-
-    let items: Vec<ListItem> = repo
-        .filtered_indices
-        .iter()
-        .enumerate()
-        .map(|(display_i, &wt_i)| {
-            let wt = &repo.worktrees[wt_i];
-            build_list_item(app, repo, wt, display_i == repo.selected_index)
-        })
-        .collect();
+    let title = format!(" {} ", repo.repo_name);
 
     let loading_indicator = match &repo.load_state {
         LoadState::Loading => format!(" {} Loading…", SPINNER[app.spinner_frame]),
@@ -72,11 +56,51 @@ fn draw_list(frame: &mut Frame, app: &App, repo: &RepoState, area: Rect) {
         return;
     }
 
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Split inner area: optional search bar + list content
+    let (search_area, list_area) = if repo.search_active {
+        let parts = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(0)])
+            .split(inner);
+        (Some(parts[0]), parts[1])
+    } else {
+        (None, inner)
+    };
+
+    // Render search bar
+    if let Some(search_rect) = search_area {
+        let search_line = Line::from(vec![
+            Span::styled("  ", Style::default()),
+            Span::styled("", Style::default().fg(Color::Cyan)),
+            Span::raw("  "),
+            Span::styled(
+                format!("{}_", repo.search_query),
+                Style::default().fg(Color::White).bold(),
+            ),
+        ]);
+        frame.render_widget(
+            Paragraph::new(search_line).style(Style::default().bg(Color::Rgb(30, 34, 42))),
+            search_rect,
+        );
+    }
+
+    let items: Vec<ListItem> = repo
+        .filtered_indices
+        .iter()
+        .enumerate()
+        .map(|(display_i, &wt_i)| {
+            let wt = &repo.worktrees[wt_i];
+            build_list_item(app, repo, wt, display_i == repo.selected_index)
+        })
+        .collect();
+
     let mut list_state = ListState::default();
     list_state.select(Some(repo.selected_index));
 
     let list = List::new(items)
-        .block(block)
         .highlight_style(
             Style::default()
                 .bg(Color::Rgb(40, 44, 52))
@@ -84,7 +108,7 @@ fn draw_list(frame: &mut Frame, app: &App, repo: &RepoState, area: Rect) {
         )
         .highlight_symbol("▶ ");
 
-    frame.render_stateful_widget(list, area, &mut list_state);
+    frame.render_stateful_widget(list, list_area, &mut list_state);
 }
 
 fn build_list_item(
@@ -99,7 +123,7 @@ fn build_list_item(
     let pr = repo.pr_cache.get(&branch_short);
     let is_loading = repo.pr_loading.contains(&branch_short);
 
-    // ── Line 1: [icon] [branch name]  [PR ref / loading] ──────────────────
+    // ── Line 1: [icon] [branch name]  [PR ref] ──────────────────────────────
 
     let (pr_icon, pr_icon_color) = if wt.is_main {
         (" ", Color::DarkGray)
@@ -115,23 +139,17 @@ fn build_list_item(
         }
     };
 
-    let pr_ref: String = if wt.is_main {
-        String::new()
-    } else if is_loading {
+    let pr_ref: String = if wt.is_main || is_loading {
         String::new()
     } else {
         match pr {
-            Some(Some(info)) => {
-                let label = match info.state {
-                    PrState::Open if info.is_draft => format!("#{} draft", info.number),
-                    PrState::Open => format!("#{}", info.number),
-                    PrState::Merged => format!("#{} merged", info.number),
-                    PrState::Closed => format!("#{} closed", info.number),
-                };
-                label
-            }
-            Some(None) => String::new(), // no PR
-            None => String::new(),
+            Some(Some(info)) => match info.state {
+                PrState::Open if info.is_draft => format!("#{} draft", info.number),
+                PrState::Open => format!("#{}", info.number),
+                PrState::Merged => format!("#{} merged", info.number),
+                PrState::Closed => format!("#{} closed", info.number),
+            },
+            _ => String::new(),
         }
     };
 
@@ -148,13 +166,13 @@ fn build_list_item(
         Span::styled(pr_ref, Style::default().fg(pr_ref_color)),
     ]);
 
-    // ── Line 2: [CI] [reviews] [+add -del] [N files] ──────────────────────
+    // ── Line 2: [CI] [reviews] [+add -del Nf] ───────────────────────────────
 
     let line2 = if wt.is_main {
-        Line::from(Span::styled("  main worktree", Style::default().fg(Color::DarkGray)))
+        Line::from(Span::styled("   primary worktree", Style::default().fg(Color::DarkGray)))
     } else if is_loading {
         Line::from(vec![
-            Span::raw("  "),
+            Span::raw("   "),
             Span::styled(
                 format!("{} fetching…", SPINNER[app.spinner_frame]),
                 Style::default().fg(Color::DarkGray),
@@ -171,28 +189,25 @@ fn build_list_item(
                 };
                 let review_color = if info.approvals > 0 { Color::Green } else { Color::DarkGray };
 
-                let mut spans = vec![Span::raw("  ")];
+                let mut spans = vec![Span::raw("   ")];
 
-                // CI
                 spans.push(Span::styled(
-                    format!("CI:{} ", info.ci_status.symbol()),
+                    format!("󰗠 {}  ", info.ci_status.symbol()),
                     Style::default().fg(ci_color),
                 ));
 
-                // Reviews
                 if info.change_requests > 0 {
                     spans.push(Span::styled(
-                        format!("✗{}  ", info.change_requests),
+                        format!("󰸞 ✗{}  ", info.change_requests),
                         Style::default().fg(Color::Red),
                     ));
                 } else {
                     spans.push(Span::styled(
-                        format!("✓{}  ", info.approvals),
+                        format!("󰸞 ✓{}  ", info.approvals),
                         Style::default().fg(review_color),
                     ));
                 }
 
-                // Diff size
                 if info.additions > 0 || info.deletions > 0 {
                     spans.push(Span::styled(
                         format!("+{}", info.additions),
@@ -213,24 +228,32 @@ fn build_list_item(
                 Line::from(spans)
             }
             Some(None) => {
-                // Cached as "no PR"
-                Line::from(Span::styled("  no pull request", Style::default().fg(Color::DarkGray)))
+                Line::from(Span::styled("   no pull request", Style::default().fg(Color::DarkGray)))
             }
-            None => {
-                // Not yet fetched (shouldn't linger long)
-                Line::from(Span::styled("  ─", Style::default().fg(Color::DarkGray)))
-            }
+            None => Line::from(Span::styled("   ─", Style::default().fg(Color::DarkGray))),
         }
     };
 
+    // ── Line 3: [calendar icon] [relative date] ─────────────────────────────
+
+    let line3 = {
+        let date_str = wt
+            .sort_time()
+            .map(|t| format!("   󰃰  {}", format_relative_time(&t)))
+            .unwrap_or_default();
+        Line::from(Span::styled(date_str, Style::default().fg(Color::DarkGray)))
+    };
+
+    // ── Blank spacer ─────────────────────────────────────────────────────────
+
     use ratatui::text::Text;
-    ListItem::new(Text::from(vec![line1, line2]))
+    ListItem::new(Text::from(vec![line1, line2, line3, Line::raw("")]))
 }
 
 fn draw_detail(frame: &mut Frame, app: &App, repo: &RepoState, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Detail ");
+        .title(" detail ");
 
     let Some(wt) = repo.selected_worktree() else {
         frame.render_widget(block, area);
@@ -240,161 +263,350 @@ fn draw_detail(frame: &mut Frame, app: &App, repo: &RepoState, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let branch = wt.display_branch();
     let branch_short = wt.branch.strip_prefix("refs/heads/").unwrap_or(&wt.branch);
     let pr = repo.pr_cache.get(branch_short).and_then(|p| p.as_ref());
     let is_pr_loading = repo.pr_loading.contains(branch_short);
 
     let mut lines: Vec<Line> = Vec::new();
-
-    // Branch + path
-    lines.push(Line::from(vec![
-        Span::styled("Branch: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(branch, Style::default().bold()),
-    ]));
-
-    let path_str = truncate_path(&wt.path, (inner.width as usize).saturating_sub(10));
-    lines.push(Line::from(vec![
-        Span::styled("Path:   ", Style::default().fg(Color::DarkGray)),
-        Span::raw(path_str),
-    ]));
-
-    if let Some((ahead, behind)) = wt.ahead_behind {
-        lines.push(Line::from(vec![
-            Span::styled("Local:  ", Style::default().fg(Color::DarkGray)),
-            Span::styled(format!("↑{} ahead", ahead), Style::default().fg(if ahead > 0 { Color::Yellow } else { Color::DarkGray })),
-            Span::raw("  "),
-            Span::styled(format!("↓{} behind", behind), Style::default().fg(if behind > 0 { Color::Red } else { Color::DarkGray })),
-        ]));
-    }
-
-    if let Some(modified) = &wt.last_modified {
-        lines.push(Line::from(vec![
-            Span::styled("Modified: ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format_relative_time(modified)),
-        ]));
-    }
-
     lines.push(Line::raw(""));
 
-    // PR section
     if wt.is_main {
-        lines.push(Line::from(Span::styled("  (main worktree)", Style::default().fg(Color::DarkGray))));
+        draw_main_detail(&mut lines, wt, inner.width);
     } else if is_pr_loading {
-        lines.push(Line::from(vec![
-            Span::styled(SPINNER[app.spinner_frame], Style::default().fg(Color::DarkGray)),
-            Span::styled(" Fetching PR…", Style::default().fg(Color::DarkGray)),
-        ]));
+        draw_loading_detail(&mut lines, app, wt, inner.width);
     } else if let Some(pr) = pr {
-        draw_pr_lines(&mut lines, pr, inner.width);
+        draw_pr_detail(&mut lines, wt, pr, inner.width);
     } else {
-        lines.push(Line::from(Span::styled("No pull request", Style::default().fg(Color::DarkGray))));
+        draw_no_pr_detail(&mut lines, wt, inner.width);
     }
 
-    // Action hints at bottom
-    if inner.height > lines.len() as u16 + 2 {
-        let gap = inner.height as usize - lines.len() - 1;
-        for _ in 0..gap {
+    // Push action hints to bottom
+    let hint_line = {
+        let mut spans = vec![];
+        if pr.is_some() {
+            spans.push(Span::styled("[o] Open PR  ", Style::default().fg(Color::DarkGray)));
+        }
+        spans.push(Span::styled("[z] Editor  ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled("[t] Terminal", Style::default().fg(Color::DarkGray)));
+        Line::from(spans)
+    };
+
+    let content_height = lines.len() as u16;
+    if inner.height > content_height + 1 {
+        let padding = (inner.height - content_height - 1) as usize;
+        for _ in 0..padding {
             lines.push(Line::raw(""));
         }
     }
+    lines.push(hint_line);
 
-    let mut hint_spans = vec![];
-    if pr.is_some() {
-        hint_spans.push(Span::styled("[o] PR  ", Style::default().fg(Color::DarkGray)));
-    }
-    hint_spans.push(Span::styled("[z] Editor  ", Style::default().fg(Color::DarkGray)));
-    hint_spans.push(Span::styled("[t] Terminal", Style::default().fg(Color::DarkGray)));
-    lines.push(Line::from(hint_spans));
-
-    let para = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(para, inner);
 }
 
-fn draw_pr_lines(lines: &mut Vec<Line>, pr: &PrInfo, width: u16) {
-    let max_title = (width as usize).saturating_sub(12);
+fn draw_main_detail(lines: &mut Vec<Line>, wt: &Worktree, width: u16) {
+    let branch = wt.display_branch();
+    let path_str = truncate_path(&wt.path, (width as usize).saturating_sub(4));
 
-    // PR title + number
     lines.push(Line::from(vec![
-        Span::styled(format!("PR #{}: ", pr.number), Style::default().fg(Color::DarkGray)),
-        Span::styled(truncate(&pr.title, max_title), Style::default().bold()),
+        Span::styled("  󰘬 ", Style::default().fg(Color::Cyan)),
+        Span::styled(branch.to_string(), Style::default().bold()),
     ]));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", path_str),
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  󰋚 Primary worktree",
+        Style::default().fg(Color::DarkGray),
+    )));
 
-    // State
-    let (state_str, state_color) = match (&pr.state, pr.is_draft) {
-        (PrState::Open, true) => ("Draft", Color::DarkGray),
-        (PrState::Open, false) => ("Open", Color::Green),
-        (PrState::Merged, _) => ("Merged", Color::Magenta),
-        (PrState::Closed, _) => ("Closed", Color::Red),
-    };
+    if let Some(ab) = wt.ahead_behind {
+        if ab.0 > 0 || ab.1 > 0 {
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    format!("↑{}", ab.0),
+                    Style::default().fg(if ab.0 > 0 { Color::Yellow } else { Color::DarkGray }),
+                ),
+                Span::raw(" ahead  "),
+                Span::styled(
+                    format!("↓{}", ab.1),
+                    Style::default().fg(if ab.1 > 0 { Color::Red } else { Color::DarkGray }),
+                ),
+                Span::raw(" behind"),
+            ]));
+        }
+    }
+
+    if let Some(t) = wt.sort_time() {
+        lines.push(Line::from(Span::styled(
+            format!("  󰃰  Modified {}", format_relative_time(&t)),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+}
+
+fn draw_loading_detail(lines: &mut Vec<Line>, app: &App, wt: &Worktree, _width: u16) {
+    let branch = wt.display_branch();
     lines.push(Line::from(vec![
-        Span::styled("Status: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(state_str, Style::default().fg(state_color).bold()),
+        Span::styled("  󰘬 ", Style::default().fg(Color::Cyan)),
+        Span::styled(branch.to_string(), Style::default().bold()),
     ]));
-
-    // CI + reviews
-    let ci_color = match pr.ci_status {
-        CiStatus::Passed => Color::Green,
-        CiStatus::Failed => Color::Red,
-        CiStatus::Running | CiStatus::Pending => Color::Yellow,
-        CiStatus::Unknown => Color::DarkGray,
-    };
+    lines.push(Line::raw(""));
     lines.push(Line::from(vec![
-        Span::styled("CI: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("{} {:?}", pr.ci_status.symbol(), pr.ci_status),
-            Style::default().fg(ci_color),
-        ),
-        Span::styled("   Reviews: ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("✓{}", pr.approvals),
-            Style::default().fg(if pr.approvals > 0 { Color::Green } else { Color::DarkGray }),
-        ),
-        if pr.change_requests > 0 {
+        Span::raw("  "),
+        Span::styled(SPINNER[app.spinner_frame], Style::default().fg(Color::DarkGray)),
+        Span::styled(" Fetching PR…", Style::default().fg(Color::DarkGray)),
+    ]));
+}
+
+fn draw_no_pr_detail(lines: &mut Vec<Line>, wt: &Worktree, width: u16) {
+    let branch = wt.display_branch();
+    let path_str = truncate_path(&wt.path, (width as usize).saturating_sub(4));
+
+    lines.push(Line::from(vec![
+        Span::styled("  󰘬 ", Style::default().fg(Color::Cyan)),
+        Span::styled(branch.to_string(), Style::default().bold()),
+    ]));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", path_str),
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::raw(""));
+
+    if let Some(ab) = wt.ahead_behind {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
             Span::styled(
-                format!("  ✗{}", pr.change_requests),
-                Style::default().fg(Color::Red),
-            )
-        } else {
-            Span::raw("")
-        },
-    ]));
+                format!("↑{}", ab.0),
+                Style::default().fg(if ab.0 > 0 { Color::Yellow } else { Color::DarkGray }),
+            ),
+            Span::raw(" ahead  "),
+            Span::styled(
+                format!("↓{}", ab.1),
+                Style::default().fg(if ab.1 > 0 { Color::Red } else { Color::DarkGray }),
+            ),
+            Span::raw(" behind upstream"),
+        ]));
+    }
 
-    // Diff stats
+    if let Some(t) = wt.sort_time() {
+        lines.push(Line::from(Span::styled(
+            format!("  󰃰  Modified {}", format_relative_time(&t)),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  No pull request",
+        Style::default().fg(Color::DarkGray),
+    )));
+}
+
+fn draw_pr_detail(lines: &mut Vec<Line>, wt: &Worktree, pr: &PrInfo, width: u16) {
+    let w = width as usize;
+
+    // ── Status pill + PR number ──────────────────────────────────────────────
+    let (state_icon, state_label, state_color) = match (&pr.state, pr.is_draft) {
+        (PrState::Open, true) => ("◐", "DRAFT", Color::DarkGray),
+        (PrState::Open, false) => ("●", "OPEN", Color::Green),
+        (PrState::Merged, _) => ("⌥", "MERGED", Color::Magenta),
+        (PrState::Closed, _) => ("○", "CLOSED", Color::DarkGray),
+    };
+
     lines.push(Line::from(vec![
+        Span::raw("  "),
         Span::styled(
-            format!("+{}", pr.additions),
-            Style::default().fg(Color::Green),
+            format!("{} {}", state_icon, state_label),
+            Style::default().fg(state_color).bold(),
         ),
+        Span::raw("  "),
         Span::styled(
-            format!(" -{}", pr.deletions),
-            Style::default().fg(Color::Red),
-        ),
-        Span::styled(
-            format!("  {} files", pr.changed_files),
+            format!("#{}", pr.number),
             Style::default().fg(Color::DarkGray),
         ),
     ]));
 
-    // Ahead/behind base
+    lines.push(Line::raw(""));
+
+    // ── Title (bold, wrapping handled by Paragraph) ──────────────────────────
+    let title = truncate(&pr.title, w.saturating_sub(4));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", title),
+        Style::default().bold(),
+    )));
+
+    lines.push(Line::raw(""));
+    lines.push(separator(w));
+    lines.push(Line::raw(""));
+
+    // ── Branch info ──────────────────────────────────────────────────────────
+    let branch = wt.display_branch();
     lines.push(Line::from(vec![
-        Span::styled(
-            format!("↑{} ahead", pr.ahead),
-            Style::default().fg(if pr.ahead > 0 { Color::Yellow } else { Color::DarkGray }),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("↓{} behind base", pr.behind),
-            Style::default().fg(if pr.behind > 0 { Color::Red } else { Color::DarkGray }),
-        ),
+        Span::styled("  󰘬 ", Style::default().fg(Color::Cyan)),
+        Span::styled(branch.to_string(), Style::default().fg(Color::White)),
     ]));
 
-    // Updated at
-    let updated = format_utc_relative(&pr.updated_at);
+    if let Some(t) = wt.sort_time() {
+        lines.push(Line::from(Span::styled(
+            format!("  󰃰  Modified {}", format_relative_time(&t)),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    if pr.ahead > 0 || pr.behind > 0 {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("↑{} ahead", pr.ahead),
+                Style::default().fg(if pr.ahead > 0 { Color::Yellow } else { Color::DarkGray }),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("↓{} behind base", pr.behind),
+                Style::default().fg(if pr.behind > 0 { Color::Red } else { Color::DarkGray }),
+            ),
+        ]));
+    }
+
+    if let Some(ab) = wt.ahead_behind {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("↑{} local ahead", ab.0),
+                Style::default().fg(if ab.0 > 0 { Color::Yellow } else { Color::DarkGray }),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                format!("↓{} local behind", ab.1),
+                Style::default().fg(if ab.1 > 0 { Color::Red } else { Color::DarkGray }),
+            ),
+        ]));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(separator(w));
+    lines.push(Line::raw(""));
+
+    // ── CHANGES section ──────────────────────────────────────────────────────
+    lines.push(section_header("CHANGES"));
+    lines.push(Line::raw(""));
+
+    if pr.additions > 0 || pr.deletions > 0 {
+        let diff_bar = diff_bar(pr.additions, pr.deletions, w.saturating_sub(18));
+        lines.push(diff_bar);
+        lines.push(Line::from(Span::styled(
+            format!("  {} file{} changed", pr.changed_files, if pr.changed_files == 1 { "" } else { "s" }),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled("  No diff data", Style::default().fg(Color::DarkGray))));
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(separator(w));
+    lines.push(Line::raw(""));
+
+    // ── CHECKS section ───────────────────────────────────────────────────────
+    lines.push(section_header("CHECKS"));
+    lines.push(Line::raw(""));
+
+    let (ci_icon, ci_label, ci_color) = match pr.ci_status {
+        CiStatus::Passed => ("󰗠", "All checks passed", Color::Green),
+        CiStatus::Failed => ("󰅙", "Checks failed", Color::Red),
+        CiStatus::Running => ("󰔟", "Checks running", Color::Yellow),
+        CiStatus::Pending => ("󰔟", "Checks pending", Color::Yellow),
+        CiStatus::Unknown => ("─", "No check data", Color::DarkGray),
+    };
+
     lines.push(Line::from(vec![
-        Span::styled("Updated: ", Style::default().fg(Color::DarkGray)),
-        Span::raw(updated),
+        Span::raw("  "),
+        Span::styled(format!("{} {}", ci_icon, ci_label), Style::default().fg(ci_color)),
     ]));
+
+    lines.push(Line::raw(""));
+    lines.push(separator(w));
+    lines.push(Line::raw(""));
+
+    // ── REVIEWS section ──────────────────────────────────────────────────────
+    lines.push(section_header("REVIEWS"));
+    lines.push(Line::raw(""));
+
+    if pr.change_requests > 0 {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("󰸞 {} change request{}", pr.change_requests, if pr.change_requests == 1 { "" } else { "s" }),
+                Style::default().fg(Color::Red),
+            ),
+        ]));
+    } else if pr.approvals > 0 {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("󰸞 {} approval{}", pr.approvals, if pr.approvals == 1 { "" } else { "s" }),
+                Style::default().fg(Color::Green),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled("  󰸞 No reviews yet", Style::default().fg(Color::DarkGray))));
+    }
+
+    let updated = format_utc_relative(&pr.updated_at);
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        format!("  󰃰  Updated {}", updated),
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    lines.push(Line::raw(""));
+    lines.push(separator(w));
+}
+
+// ── Widget helpers ────────────────────────────────────────────────────────────
+
+fn separator(width: usize) -> Line<'static> {
+    let line = "─".repeat(width.saturating_sub(2));
+    Line::from(Span::styled(
+        format!(" {}", line),
+        Style::default().fg(Color::Rgb(60, 64, 72)),
+    ))
+}
+
+fn section_header(title: &'static str) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("  {}", title),
+        Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn diff_bar(additions: u32, deletions: u32, bar_width: usize) -> Line<'static> {
+    let total = (additions + deletions) as f64;
+    let bar_w = bar_width.max(4);
+
+    let (add_blocks, del_blocks) = if total == 0.0 {
+        (0, 0)
+    } else {
+        let add_n = ((additions as f64 / total) * bar_w as f64).round() as usize;
+        let del_n = bar_w - add_n;
+        (add_n, del_n)
+    };
+
+    let add_bar: String = "█".repeat(add_blocks);
+    let del_bar: String = "█".repeat(del_blocks);
+
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(format!("+{}", additions), Style::default().fg(Color::Green)),
+        Span::raw("  "),
+        Span::styled(add_bar, Style::default().fg(Color::Green)),
+        Span::styled(del_bar, Style::default().fg(Color::Red)),
+        Span::raw("  "),
+        Span::styled(format!("-{}", deletions), Style::default().fg(Color::Red)),
+    ])
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -409,7 +621,6 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn truncate_path(path: &std::path::Path, max: usize) -> String {
     let s = path.to_string_lossy();
-    // Replace home dir with ~
     let s = if let Some(home) = dirs::home_dir() {
         let home_str = home.to_string_lossy();
         if s.starts_with(home_str.as_ref()) {

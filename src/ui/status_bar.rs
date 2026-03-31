@@ -42,7 +42,19 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
             )
         }
         Screen::CreateWorktree => {
-            "[Enter] Create  [Space] Toggle existing  [Esc] Cancel".to_string()
+            let repo = app.repo();
+            match repo.map(|r| (&r.create_dialog.mode, &r.create_dialog.step)) {
+                Some((crate::app::CreateMode::NewBranch, crate::app::CreateStep::Input)) => {
+                    "[Enter] Next  [Tab] Existing mode  [Esc] Cancel".to_string()
+                }
+                Some((crate::app::CreateMode::NewBranch, crate::app::CreateStep::BaseBranchPicker)) => {
+                    "[Enter] Select base  [↑↓] Navigate  [Esc] Back".to_string()
+                }
+                Some((crate::app::CreateMode::ExistingBranch, _)) => {
+                    "[Enter] Create  [Tab] New mode  [↑↓] Navigate  [Esc] Cancel".to_string()
+                }
+                None => "[Esc] Cancel".to_string(),
+            }
         }
         Screen::ConfirmDelete(_) => {
             "[Enter] Confirm delete  [b] Toggle delete branch  [Esc] Cancel".to_string()

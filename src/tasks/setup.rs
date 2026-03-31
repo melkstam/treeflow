@@ -7,11 +7,13 @@ use crate::message::Message;
 
 /// Create a new worktree at `path` on branch `branch`.
 /// If `from_existing` is true, checks out an existing branch instead of creating one.
+/// `base_branch` (only used when `!from_existing`) specifies the starting point; defaults to HEAD.
 pub async fn create_worktree(
     repo_root: &Path,
     path: &Path,
     branch: &str,
     from_existing: bool,
+    base_branch: Option<&str>,
 ) -> Result<()> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-C").arg(repo_root).arg("worktree").arg("add");
@@ -21,6 +23,9 @@ pub async fn create_worktree(
         cmd.arg(branch);
     } else {
         cmd.arg("-b").arg(branch);
+        if let Some(base) = base_branch {
+            cmd.arg(base);
+        }
     }
 
     let output = cmd.output().await.context("failed to run git worktree add")?;
