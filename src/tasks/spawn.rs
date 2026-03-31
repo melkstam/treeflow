@@ -67,6 +67,37 @@ pub fn spawn_github_fetch(
     });
 }
 
+/// Spawn a task to load all local+remote branches for the create dialog.
+pub fn spawn_load_branches(tx: mpsc::Sender<Message>, repo_index: usize, repo_root: PathBuf) {
+    tokio::spawn(async move {
+        let output = tokio::process::Command::new("git")
+            .args([
+                "-C",
+                repo_root.to_str().unwrap_or("."),
+                "branch",
+                "-a",
+                "--format=%(refname:short)",
+                "--sort=-committerdate",
+            ])
+            .output()
+            .await;
+
+        let branches = match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut seen = std::collections::HashSet::new();
+                text.lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|b| !b.is_empty() && !b.contains("HEAD") && seen.insert(b.clone()))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+
+        let _ = tx.send(Message::BranchesLoaded { repo_index, branches }).await;
+    });
+}
+
 /// Spawn the auto-refresh background task for a single repo.
 /// Sends `Message::RefreshGitHub { repo_index }` every `interval_secs` seconds.
 pub fn spawn_auto_refresh(

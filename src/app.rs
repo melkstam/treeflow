@@ -23,6 +23,97 @@ pub enum Screen {
     RepoManager,
 }
 
+// ── Create dialog state ───────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateMode {
+    NewBranch,
+    ExistingBranch,
+}
+
+/// Which input field is active in the new-branch form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateField {
+    BranchName,
+    BaseBranch,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateDialogState {
+    pub mode: CreateMode,
+    pub active_field: CreateField,
+    /// Whether ↑↓ cursor is inside the base-branch suggestion list (vs the text input).
+    pub base_in_list: bool,
+    // New branch mode
+    pub new_branch_name: String,
+    pub base_branch_search: String,
+    pub base_branch_index: usize,
+    pub base_branch_selected: Option<String>, // None = default (HEAD)
+    // Existing branch mode
+    pub branch_search: String,
+    pub branch_list_index: usize,
+}
+
+impl Default for CreateDialogState {
+    fn default() -> Self {
+        Self {
+            mode: CreateMode::NewBranch,
+            active_field: CreateField::BranchName,
+            base_in_list: false,
+            new_branch_name: String::new(),
+            base_branch_search: String::new(),
+            base_branch_index: 0,
+            base_branch_selected: None,
+            branch_search: String::new(),
+            branch_list_index: 0,
+        }
+    }
+}
+
+impl CreateDialogState {
+    /// Returns filtered branches for the base-branch picker or existing-branch picker.
+    pub fn filtered_branches<'a>(&self, branches: &'a [String]) -> Vec<&'a String> {
+        let q = match &self.mode {
+            CreateMode::NewBranch => self.base_branch_search.to_lowercase(),
+            CreateMode::ExistingBranch => self.branch_search.to_lowercase(),
+        };
+        if q.is_empty() {
+            branches.iter().collect()
+        } else {
+            branches.iter().filter(|b| b.to_lowercase().contains(&q)).collect()
+        }
+    }
+
+    pub fn move_list_up(&mut self) {
+        let idx = self.list_index_mut();
+        if *idx > 0 {
+            *idx -= 1;
+        }
+    }
+
+    pub fn move_list_down(&mut self, max: usize) {
+        let idx = self.list_index_mut();
+        if max > 0 {
+            *idx = (*idx + 1).min(max - 1);
+        }
+    }
+
+    fn list_index_mut(&mut self) -> &mut usize {
+        match &self.mode {
+            CreateMode::NewBranch => &mut self.base_branch_index,
+            CreateMode::ExistingBranch => &mut self.branch_list_index,
+        }
+    }
+
+    pub fn active_search_mut(&mut self) -> &mut String {
+        match (&self.mode, &self.active_field) {
+            (CreateMode::NewBranch, CreateField::BranchName) => &mut self.new_branch_name,
+            (CreateMode::NewBranch, CreateField::BaseBranch) => &mut self.base_branch_search,
+            (CreateMode::ExistingBranch, _) => &mut self.branch_search,
+        }
+    }
+}
+
 // ── Load state ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,9 +163,12 @@ pub struct RepoState {
 
     // Dialog / screen state (per-repo so tab switching preserves them)
     pub screen: Screen,
-    pub create_branch_name: String,
-    pub create_from_existing: bool,
+    pub create_dialog: CreateDialogState,
     pub delete_also_branch: bool,
+
+    // Branch list for create dialog (loaded on open)
+    pub available_branches: Vec<String>,
+    pub branches_loading: bool,
 }
 
 impl RepoState {
@@ -95,9 +189,10 @@ impl RepoState {
             github_client: None,
             github_available: true,
             screen: Screen::WorktreeList,
-            create_branch_name: String::new(),
-            create_from_existing: false,
+            create_dialog: CreateDialogState::default(),
             delete_also_branch: false,
+            available_branches: Vec::new(),
+            branches_loading: false,
         }
     }
 
@@ -453,6 +548,14 @@ impl App {
                 }
             }
 
+            // ── Branch list ───────────────────────────────────────────────────
+            Message::BranchesLoaded { repo_index, branches } => {
+                if let Some(repo) = self.repos.get_mut(repo_index) {
+                    repo.available_branches = branches;
+                    repo.branches_loading = false;
+                }
+            }
+
             // ── Multi-repo ────────────────────────────────────────────────────
             Message::SwitchRepo(index) => {
                 if index < self.repos.len() {
@@ -595,10 +698,16 @@ impl App {
 
             // Actions
             KeyCode::Char('n') => {
-                if let Some(r) = self.repo_mut() {
+                let repo_index = self.active_repo;
+                if let Some(r) = self.repos.get_mut(repo_index) {
                     r.screen = Screen::CreateWorktree;
-                    r.create_branch_name.clear();
-                    r.create_from_existing = false;
+                    r.create_dialog = CreateDialogState::default();
+                    // Kick off branch load if not already loaded
+                    if r.available_branches.is_empty() && !r.branches_loading {
+                        r.branches_loading = true;
+                        let root = r.repo_root.clone();
+                        spawn::spawn_load_branches(tx.clone(), repo_index, root);
+                    }
                 }
             }
             KeyCode::Char('d') => {
@@ -720,55 +829,215 @@ impl App {
     }
 
     fn handle_key_create(&mut self, key: KeyEvent, tx: &mpsc::Sender<Message>) {
+        let Some(repo) = self.repos.get(self.active_repo) else { return };
+        let mode = repo.create_dialog.mode.clone();
+        let active_field = repo.create_dialog.active_field.clone();
+        let base_in_list = repo.create_dialog.base_in_list;
+
         match key.code {
             KeyCode::Esc => {
                 if let Some(r) = self.repo_mut() {
                     r.screen = Screen::WorktreeList;
                 }
             }
-            KeyCode::Tab => {
-                // Tab: toggle from_existing
-                if let Some(r) = self.repo_mut() {
-                    r.create_from_existing = !r.create_from_existing;
-                }
-            }
-            KeyCode::Char(' ') => {
-                if key.modifiers == KeyModifiers::NONE {
-                    if let Some(r) = self.repo_mut() {
-                        r.create_from_existing = !r.create_from_existing;
+
+            KeyCode::Tab | KeyCode::BackTab => {
+                match mode {
+                    CreateMode::NewBranch => {
+                        // Toggle active field between BranchName and BaseBranch
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog.active_field = match active_field {
+                            CreateField::BranchName => CreateField::BaseBranch,
+                            CreateField::BaseBranch => CreateField::BranchName,
+                        };
+                        r.create_dialog.base_in_list = false;
+                    }
+                    CreateMode::ExistingBranch => {
+                        // Switch to NewBranch mode
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog = CreateDialogState {
+                            mode: CreateMode::NewBranch,
+                            ..CreateDialogState::default()
+                        };
+                        if r.available_branches.is_empty() && !r.branches_loading {
+                            r.branches_loading = true;
+                            let root = r.repo_root.clone();
+                            let idx = self.active_repo;
+                            spawn::spawn_load_branches(tx.clone(), idx, root);
+                        }
                     }
                 }
             }
+
+            KeyCode::Up => {
+                match (&mode, &active_field) {
+                    (CreateMode::NewBranch, CreateField::BaseBranch) if base_in_list => {
+                        let r = self.repo_mut().unwrap();
+                        if r.create_dialog.base_branch_index == 0 {
+                            r.create_dialog.base_in_list = false;
+                        } else {
+                            r.create_dialog.base_branch_index -= 1;
+                        }
+                    }
+                    (CreateMode::ExistingBranch, _) => {
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog.move_list_up();
+                    }
+                    _ => {}
+                }
+            }
+
+            KeyCode::Down => {
+                match (&mode, &active_field) {
+                    (CreateMode::NewBranch, CreateField::BaseBranch) if !base_in_list => {
+                        // Enter the list
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog.base_in_list = true;
+                        r.create_dialog.base_branch_index = 0;
+                    }
+                    (CreateMode::NewBranch, CreateField::BaseBranch) if base_in_list => {
+                        let max = {
+                            let r = self.repos.get(self.active_repo).unwrap();
+                            r.create_dialog.filtered_branches(&r.available_branches).len()
+                        };
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog.move_list_down(max);
+                    }
+                    (CreateMode::ExistingBranch, _) => {
+                        let max = {
+                            let r = self.repos.get(self.active_repo).unwrap();
+                            r.create_dialog.filtered_branches(&r.available_branches).len()
+                        };
+                        let r = self.repo_mut().unwrap();
+                        r.create_dialog.move_list_down(max);
+                    }
+                    _ => {}
+                }
+            }
+
             KeyCode::Backspace => {
-                if let Some(r) = self.repo_mut() {
-                    r.create_branch_name.pop();
+                let r = self.repo_mut().unwrap();
+                r.create_dialog.active_search_mut().pop();
+                // Any edit resets list cursor back to text input
+                if r.create_dialog.active_field == CreateField::BaseBranch {
+                    r.create_dialog.base_in_list = false;
+                    r.create_dialog.base_branch_index = 0;
+                }
+                if r.create_dialog.mode == CreateMode::ExistingBranch {
+                    r.create_dialog.branch_list_index = 0;
                 }
             }
-            KeyCode::Char(c) => {
-                if let Some(r) = self.repo_mut() {
-                    r.create_branch_name.push(c);
+
+            KeyCode::Char(c)
+                if key.modifiers == KeyModifiers::NONE
+                    || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                let r = self.repo_mut().unwrap();
+                r.create_dialog.active_search_mut().push(c);
+                // Typing always moves cursor back to text input
+                if r.create_dialog.active_field == CreateField::BaseBranch {
+                    r.create_dialog.base_in_list = false;
+                    r.create_dialog.base_branch_index = 0;
+                }
+                if r.create_dialog.mode == CreateMode::ExistingBranch {
+                    r.create_dialog.branch_list_index = 0;
                 }
             }
+
             KeyCode::Enter => {
-                self.confirm_create(tx);
+                match (&mode, &active_field) {
+                    // NewBranch / BranchName: move focus to BaseBranch
+                    (CreateMode::NewBranch, CreateField::BranchName) => {
+                        let branch = {
+                            let r = self.repos.get(self.active_repo).unwrap();
+                            r.create_dialog.new_branch_name.trim().to_string()
+                        };
+                        if branch.is_empty() {
+                            self.set_status("Branch name cannot be empty", StatusLevel::Warning);
+                        } else if let Some(r) = self.repo_mut() {
+                            r.create_dialog.active_field = CreateField::BaseBranch;
+                            r.create_dialog.base_in_list = false;
+                        }
+                    }
+
+                    // NewBranch / BaseBranch / in list: pick item as base and create
+                    (CreateMode::NewBranch, CreateField::BaseBranch) if base_in_list => {
+                        let base = {
+                            let repo = self.repos.get(self.active_repo).unwrap();
+                            let filtered =
+                                repo.create_dialog.filtered_branches(&repo.available_branches);
+                            filtered
+                                .get(repo.create_dialog.base_branch_index)
+                                .map(|s| s.to_string())
+                        };
+                        if let Some(r) = self.repo_mut() {
+                            r.create_dialog.base_branch_selected = base;
+                        }
+                        self.confirm_create(tx);
+                    }
+
+                    // NewBranch / BaseBranch / text input: use typed text as base and create
+                    (CreateMode::NewBranch, CreateField::BaseBranch) => {
+                        let base = {
+                            let r = self.repos.get(self.active_repo).unwrap();
+                            let s = r.create_dialog.base_branch_search.trim().to_string();
+                            if s.is_empty() { None } else { Some(s) }
+                        };
+                        if let Some(r) = self.repo_mut() {
+                            r.create_dialog.base_branch_selected = base;
+                        }
+                        self.confirm_create(tx);
+                    }
+
+                    // ExistingBranch: pick highlighted branch and create
+                    (CreateMode::ExistingBranch, _) => {
+                        let branch = {
+                            let repo = self.repos.get(self.active_repo).unwrap();
+                            let filtered =
+                                repo.create_dialog.filtered_branches(&repo.available_branches);
+                            filtered
+                                .get(repo.create_dialog.branch_list_index)
+                                .map(|s| (*s).clone())
+                        };
+                        if let Some(branch) = branch {
+                            if let Some(r) = self.repo_mut() {
+                                r.create_dialog.branch_search = branch;
+                            }
+                            self.confirm_create(tx);
+                        } else {
+                            self.set_status("No branch selected", StatusLevel::Warning);
+                        }
+                    }
+                }
             }
+
             _ => {}
         }
     }
 
     fn confirm_create(&mut self, tx: &mpsc::Sender<Message>) {
         let Some(repo) = self.repo() else { return };
-        let branch = repo.create_branch_name.trim().to_string();
+
+        let (branch, from_existing, base_branch) = match repo.create_dialog.mode {
+            CreateMode::NewBranch => {
+                let name = repo.create_dialog.new_branch_name.trim().to_string();
+                let base = repo.create_dialog.base_branch_selected.clone();
+                (name, false, base)
+            }
+            CreateMode::ExistingBranch => {
+                let name = repo.create_dialog.branch_search.trim().to_string();
+                (name, true, None)
+            }
+        };
+
         if branch.is_empty() {
             self.set_status("Branch name cannot be empty", StatusLevel::Warning);
             return;
         }
 
         let repo_root = repo.repo_root.clone();
-        let from_existing = repo.create_from_existing;
         let repo_index = self.active_repo;
 
-        // Derive worktree path
         let worktree_dir = config::resolve_worktree_base_dir(
             &self.global_config,
             repo.repo_config.as_ref(),
@@ -778,37 +1047,31 @@ impl App {
         let dir_name = branch.replace('/', "-");
         let worktree_path = worktree_dir.join(&dir_name);
 
-        // Collect config for file copy + setup script
-        let copy_files =
-            config::merged_copy_files(&self.global_config, repo.repo_config.as_ref());
-        let setup_script = repo
-            .repo_config
-            .as_ref()
-            .and_then(|c| c.setup_script.clone());
-        let main_worktree = repo
-            .worktrees
-            .iter()
-            .find(|w| w.is_main)
-            .map(|w| w.path.clone());
+        let copy_files = config::merged_copy_files(&self.global_config, repo.repo_config.as_ref());
+        let setup_script = repo.repo_config.as_ref().and_then(|c| c.setup_script.clone());
+        let main_worktree = repo.worktrees.iter().find(|w| w.is_main).map(|w| w.path.clone());
 
         let tx = tx.clone();
         tokio::spawn(async move {
-            // 1. Create worktree
-            if let Err(e) =
-                crate::tasks::setup::create_worktree(&repo_root, &worktree_path, &branch, from_existing).await
+            if let Err(e) = crate::tasks::setup::create_worktree(
+                &repo_root,
+                &worktree_path,
+                &branch,
+                from_existing,
+                base_branch.as_deref(),
+            )
+            .await
             {
                 let _ = tx.send(Message::WorktreeCreateFailed { repo_index, error: e.to_string() }).await;
                 return;
             }
 
-            // 2. Copy files
             if let Some(main_path) = main_worktree {
                 let _ = crate::tasks::setup::copy_files(&main_path, &worktree_path, &copy_files).await;
             }
 
             let _ = tx.send(Message::WorktreeCreated { repo_index, path: worktree_path.clone() }).await;
 
-            // 3. Run setup script (async, result sent separately)
             if let Some(script) = setup_script {
                 crate::tasks::setup::run_setup_script(worktree_path, script, tx, repo_index).await;
             }

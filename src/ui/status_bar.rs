@@ -43,14 +43,17 @@ pub fn draw(frame: &mut Frame, app: &App, area: Rect) {
         }
         Screen::CreateWorktree => {
             let repo = app.repo();
-            match repo.map(|r| (&r.create_dialog.mode, &r.create_dialog.step)) {
-                Some((crate::app::CreateMode::NewBranch, crate::app::CreateStep::Input)) => {
-                    "[Enter] Next  [Tab] Existing mode  [Esc] Cancel".to_string()
+            match repo.map(|r| (&r.create_dialog.mode, &r.create_dialog.active_field, r.create_dialog.base_in_list)) {
+                Some((crate::app::CreateMode::NewBranch, crate::app::CreateField::BranchName, _)) => {
+                    "[Enter] Next field  [Tab] Existing mode  [Esc] Cancel".to_string()
                 }
-                Some((crate::app::CreateMode::NewBranch, crate::app::CreateStep::BaseBranchPicker)) => {
-                    "[Enter] Select base  [↑↓] Navigate  [Esc] Back".to_string()
+                Some((crate::app::CreateMode::NewBranch, crate::app::CreateField::BaseBranch, false)) => {
+                    "[↓] Browse list  [Enter] Create  [Tab] Switch field  [Esc] Cancel".to_string()
                 }
-                Some((crate::app::CreateMode::ExistingBranch, _)) => {
+                Some((crate::app::CreateMode::NewBranch, crate::app::CreateField::BaseBranch, true)) => {
+                    "[↑↓] Navigate  [Enter] Select+Create  [↑ at top] Back to input  [Esc] Cancel".to_string()
+                }
+                Some((crate::app::CreateMode::ExistingBranch, _, _)) => {
                     "[Enter] Create  [Tab] New mode  [↑↓] Navigate  [Esc] Cancel".to_string()
                 }
                 None => "[Esc] Cancel".to_string(),

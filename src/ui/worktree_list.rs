@@ -192,18 +192,18 @@ fn build_list_item(
                 let mut spans = vec![Span::raw("   ")];
 
                 spans.push(Span::styled(
-                    format!("󰗠 {}  ", info.ci_status.symbol()),
+                    format!("CI {}  ", info.ci_status.symbol()),
                     Style::default().fg(ci_color),
                 ));
 
                 if info.change_requests > 0 {
                     spans.push(Span::styled(
-                        format!("󰸞 ✗{}  ", info.change_requests),
+                        format!("{} req  ", info.change_requests),
                         Style::default().fg(Color::Red),
                     ));
                 } else {
                     spans.push(Span::styled(
-                        format!("󰸞 ✓{}  ", info.approvals),
+                        format!("{} appr  ", info.approvals),
                         Style::default().fg(review_color),
                     ));
                 }
@@ -598,14 +598,16 @@ fn diff_bar(additions: u32, deletions: u32, bar_width: usize) -> Line<'static> {
     let add_bar: String = "█".repeat(add_blocks);
     let del_bar: String = "█".repeat(del_blocks);
 
+    // Fixed-width labels keep the bar anchored regardless of digit count.
+    let add_label = format!("{:<6}", format!("+{}", additions));
+    let del_label = format!("{:>6}", format!("-{}", deletions));
+
     Line::from(vec![
         Span::raw("  "),
-        Span::styled(format!("+{}", additions), Style::default().fg(Color::Green)),
-        Span::raw("  "),
+        Span::styled(add_label, Style::default().fg(Color::Green)),
         Span::styled(add_bar, Style::default().fg(Color::Green)),
         Span::styled(del_bar, Style::default().fg(Color::Red)),
-        Span::raw("  "),
-        Span::styled(format!("-{}", deletions), Style::default().fg(Color::Red)),
+        Span::styled(del_label, Style::default().fg(Color::Red)),
     ])
 }
 
